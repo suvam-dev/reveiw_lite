@@ -1,0 +1,12 @@
+[
+  {"id":"ownership","path":"records.py","code":"def get_record(records, user_id, key):\n    record = records[key]\n    return record","line":3,"category":"security","match":"ownership|owned|authoriz|belongs"},
+  {"id":"none","path":"formatter.py","code":"def display(profile):\n    return profile.name.strip()","line":2,"category":"correctness","match":"none|null|missing profile"},
+  {"id":"offset","path":"scores.py","code":"def total(items):\n    return sum(items[1:])","line":2,"category":"correctness","match":"first|skip|omit|off.by.one"},
+  {"id":"exception","path":"writes.py","code":"def save(store, value):\n    try:\n        store.write(value)\n    except OSError:\n        return True\n    return True","line":5,"category":"reliability","match":"swallow|success|fail|error"},
+  {"id":"boolean","path":"stock.py","code":"def should_reorder(in_stock, discontinued):\n    return not in_stock or discontinued","line":2,"category":"correctness","match":"discontinued|boolean|or"},
+  {"id":"integrity","path":"transfer.py","code":"def transfer(balance, amount):\n    return balance + amount","line":2,"category":"data integrity","match":"subtract|add|increase|debit"},
+  {"id":"cross_file","path":"labels.py","code":"from storage import retrieve\n\ndef label(item_id):\n    return retrieve(item_id).upper()","related":{"storage.py":"def retrieve(item_id):\n    return {'label': str(item_id)}"},"line":4,"category":"correctness","match":"dict|mapping|label"},
+  {"id":"resource","path":"reader.py","code":"def read_line(path):\n    stream = open(path)\n    return stream.readline()","line":2,"category":"reliability","match":"clos|leak|context manager"},
+  {"id":"clean_total","path":"totals.py","code":"def total(items):\n    return sum(items)"},
+  {"id":"clean_handle","path":"reader.py","code":"def read_line(path):\n    with open(path) as stream:\n        return stream.readline()"}
+]
