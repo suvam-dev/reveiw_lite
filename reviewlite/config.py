@@ -1,11 +1,13 @@
 from pathlib import Path
 
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=".env", env_ignore_empty=True, extra="ignore"
+    )
 
     github_app_slug: str = ""
     github_app_id: int | None = None
@@ -16,3 +18,15 @@ class Settings(BaseSettings):
     auto_publish: bool = False
     allow_private_processing: bool = False
     max_webhook_bytes: int = 2 * 1024 * 1024
+
+    google_api_key: SecretStr | None = None
+    flash_model: str = ""
+    pro_model: str = ""
+    model_pricing_json_path: Path | None = None
+    max_input_tokens_per_pr: int = Field(default=40000, gt=0)
+    max_output_tokens_per_pr: int = Field(default=8000, gt=0)
+    max_model_calls: int = Field(default=5, gt=0, le=5)
+    max_pro_calls: int = Field(default=1, ge=0, le=1)
+    max_context_rounds: int = Field(default=3, ge=0, le=3)
+    max_tool_calls: int = Field(default=8, ge=0, le=8)
+    max_estimated_cost_usd: float = Field(default=0.10, gt=0, allow_inf_nan=False)
