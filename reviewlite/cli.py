@@ -4,10 +4,14 @@ from dataclasses import asdict
 
 import httpx
 
+from reviewlite.agent.budget import Budget, Pricing
+from reviewlite.agent.graph import review
+from reviewlite.agent.models import Gemini
 from reviewlite.config import Settings
 from reviewlite.github.client import GitHub
 from reviewlite.github.diff import added_lines
 from reviewlite.github.publisher import Comment, StalePullRequest, publish
+from reviewlite.github.source import load_source
 from reviewlite.github.webhooks import Repository
 from reviewlite.storage import Store
 
@@ -16,7 +20,7 @@ def smoke(github: GitHub, args) -> dict:
     path = github.pull_path(args.owner, args.repo, args.pr)
     token = github.token(args.installation, args.repository_id)
     repository = Repository.model_validate(
-        github.request("GET", path.split("/pulls/")[0], token).json()
+        github.request("GET", path.rsplit("/pulls/", 1)[0], token).json()
     )
     if repository.id != args.repository_id:
         raise ValueError("Repository ID does not match")
@@ -60,17 +64,87 @@ def smoke(github: GitHub, args) -> dict:
     return result
 
 
+def dry_review(github: GitHub, args):
+    settings = github.settings
+    if (
+        not settings.google_api_key
+        or not settings.flash_model
+        or not settings.model_pricing_json_path
+    ):
+        raise ValueError(
+            "Set the Gemini credentials, Flash model and model pricing file"
+        )
+    pricing = Pricing.model_validate_json(settings.model_pricing_json_path.read_bytes())
+    if settings.flash_model not in pricing.rates or (
+        settings.pro_model and settings.pro_model not in pricing.rates
+    ):
+        raise ValueError("Set prices for the configured models")
+    budget = Budget(settings, pricing)
+    github.deadline = budget.deadline
+    path = github.pull_path(args.owner, args.repo, args.pr)
+    token = github.token(args.installation, args.repository_id)
+    store = Store(settings.database_path)
+
+    def authorized():
+        repo_path = path.rsplit("/pulls/", 1)[0]
+        repository = Repository.model_validate(
+            github.request("GET", repo_path, token).json()
+        )
+        if repository.id != args.repository_id:
+            return False
+        if not repository.private:
+            return True
+        if not settings.allow_private_processing or not store.path.is_file():
+            return False
+        policy = store.repository_policy(args.installation, args.repository_id)
+        return bool(
+            policy
+            and policy["active"]
+            and policy["private_opt_in"]
+            and policy["consent"]
+        )
+
+    if not authorized():
+        raise ValueError(
+            "Repository identity or processing consent could not be verified"
+        )
+    pr = github.pull(path, token)
+    if pr.draft or pr.state != "open":
+        raise ValueError("Select an open pull request that is ready for review")
+    source = load_source(github, path, token, pr, args.repository_id)
+    if github.pull(path, token) != pr:
+        raise StalePullRequest
+    result = review(source, Gemini(budget, authorized), budget)
+    return {
+        "head": pr.head.sha,
+        "status": "partial" if result.partial else "completed",
+        "reviewed": result.reviewed,
+        "omitted": result.omitted,
+        "findings": [finding.model_dump() for finding in result.findings],
+        "estimated_cost_usd": budget.cost,
+        "usage": budget.report(),
+    }
+
+
+def add_target(parser):
+    parser.add_argument("owner")
+    parser.add_argument("repo")
+    parser.add_argument("pr", type=int)
+    parser.add_argument("--installation", type=int, required=True)
+    parser.add_argument("--repository-id", type=int, required=True)
+
+
 def main():
     parser = argparse.ArgumentParser(prog="reviewlite")
     commands = parser.add_subparsers(dest="command", required=True)
     check = commands.add_parser(
         "smoke", help="Validate and optionally publish a test review"
     )
-    check.add_argument("owner")
-    check.add_argument("repo")
-    check.add_argument("pr", type=int)
-    check.add_argument("--installation", type=int, required=True)
-    check.add_argument("--repository-id", type=int, required=True)
+    add_target(check)
+    dry = commands.add_parser(
+        "review", help="Run a model review and print findings locally"
+    )
+    add_target(dry)
     check.add_argument("--path")
     check.add_argument("--line", type=int)
     check.add_argument(
@@ -117,23 +191,35 @@ def main():
             )
             print("Policy saved.")
         return
-    if args.line is not None and not args.path:
+    if min(args.installation, args.repository_id, args.pr) < 1:
+        parser.error("Installation, repository and PR IDs must be positive")
+    if args.command == "smoke" and args.line is not None and not args.path:
         parser.error("--line requires --path")
-    if args.suggestion is not None and (
-        not args.path
-        or args.line is None
-        or any(char in args.suggestion for char in "`\r\n")
+    if (
+        args.command == "smoke"
+        and args.suggestion is not None
+        and (
+            not args.path
+            or args.line is None
+            or any(char in args.suggestion for char in "`\r\n")
+        )
     ):
         parser.error(
             "--suggestion requires --path, --line and a single line without backticks"
         )
     try:
         with httpx.Client(timeout=10) as client:
-            print(json.dumps(smoke(GitHub(Settings(), client), args), indent=2))
+            github = GitHub(Settings(), client)
+            result = (
+                smoke(github, args)
+                if args.command == "smoke"
+                else dry_review(github, args)
+            )
+            print(json.dumps(result, indent=2))
     except StalePullRequest:
-        parser.exit(1, "Pull request changed during the smoke review.\n")
+        parser.exit(1, "Pull request changed during the review.\n")
     except (httpx.HTTPError, OSError, ValueError) as error:
         print_message = (
             str(error) if type(error) is ValueError else type(error).__name__
         )
-        parser.exit(1, f"Smoke review failed: {print_message}\n")
+        parser.exit(1, f"Review failed: {print_message}\n")

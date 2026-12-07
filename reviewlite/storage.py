@@ -224,6 +224,15 @@ class Store:
                 (installation, repository, private, publish, consent),
             )
 
+    def repository_policy(self, installation_id: int, repository_id: int):
+        with self.connect() as db:
+            return db.execute(
+                """SELECT p.*, COALESCE(i.active, 1) AS active
+                FROM repository_policies p LEFT JOIN installations i ON i.id=p.installation_id
+                WHERE p.installation_id=? AND p.repository_id=?""",
+                (installation_id, repository_id),
+            ).fetchone()
+
     def report(self, job_id: str):
         with self.connect() as db:
             result = db.execute(

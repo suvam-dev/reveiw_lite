@@ -12,7 +12,7 @@ cp .env.example .env
 uv run uvicorn reviewlite.app:create_app --factory --workers 1
 ```
 
-Set the GitHub App ID, slug, private key path and webhook secret in `.env`. Keep the key outside the repository or mount it as a secret file. Set the Google API key, Flash and Pro model IDs, and the path to a model pricing JSON file. Check the model IDs available to your account and the rates for its tier. The pricing file uses this format, with rates in USD per million tokens. Replace the placeholders with your actual model IDs and rates.
+Set the GitHub App ID, slug, private key path and webhook secret in `.env`. Keep the key outside the repository or mount it as a secret file. Set the Google API key, Flash and Pro model IDs, and the path to a model pricing JSON file. Check the model IDs available to your account and the rates for its tier. The pricing file uses this format, with rates in USD per million tokens. Replace the placeholders with your actual model IDs and rates. If a model changes rates at an input threshold, add a `tiers` object keyed by model ID. Each entry is a list of rate objects with an additional `above_input_tokens` field.
 
 ```json
 {
@@ -30,7 +30,7 @@ The service responds to `GET /healthz` on startup. `GET /readyz` returns success
 
 1. [Register a GitHub App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app). Set its webhook URL to your HTTPS endpoint followed by `/webhooks/github`, and set the same secret in GitHub and `.env`.
 2. Grant Contents read and Pull requests write. Subscribe to pull request and installation events. Install the app only on test repositories you control. The [public fixture PR](https://github.com/suvam-dev/reviewlite-integration-public/pull/1) and [private fixture PR](https://github.com/suvam-dev/reviewlite-integration-private/pull/1) contain the same two-line synthetic example.
-3. Run the smoke command with the numeric installation and repository IDs. The default prints the selected line and commit without posting. On the synthetic fixture, add `--publish` to submit the review from the app. Add `--private-consent` only when the repository owner has authorized the private smoke test, and enable `ALLOW_PRIVATE_PROCESSING=true` for that private test.
+3. Run the smoke command with the numeric installation and repository IDs. The public fixture repository ID is `1487417449` and the private fixture repository ID is `1487417666`. The default prints the selected line and commit without posting. On the synthetic fixture, add `--publish` to submit the review from the app. Add `--private-consent` only when the repository owner has authorized the private smoke test, and enable `ALLOW_PRIVATE_PROCESSING=true` for that private test.
 
 ```sh
 uv run reviewlite smoke OWNER REPO PR_NUMBER \
@@ -39,6 +39,13 @@ uv run reviewlite smoke OWNER REPO PR_NUMBER \
 ```
 
 Open or reopen a PR after installation to test webhook delivery and the worker. ReviewLite ignores draft PRs. To read a report locally, look up the job ID in the `review_jobs` SQLite table and pass it to `uv run reviewlite report JOB_ID`.
+
+For an interactive dry run that prints the findings and usage locally, use the model review command. It sends eligible source to the configured provider, so run it only where you have permission to do so.
+
+```sh
+uv run reviewlite review OWNER REPO PR_NUMBER \
+  --installation INSTALLATION_ID --repository-id REPO_ID
+```
 
 An authorized operator records private-processing consent and automated publishing separately for each repository. The operator is responsible for checking ownership and keeping a reference to the authorization. GitHub App installation alone grants repository access and does not authorize sending private code to a model provider. Private inference requires approved provider terms, `ALLOW_PRIVATE_PROCESSING=true`, and an explicit repository policy. Automatic publication requires both `AUTO_PUBLISH=true` and the repository's publication policy.
 
