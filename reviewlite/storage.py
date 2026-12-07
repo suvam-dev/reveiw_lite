@@ -1,0 +1,168 @@
+import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
+from time import time
+from uuid import uuid4
+
+from reviewlite.github.webhooks import REVIEW_ACTIONS, InstallationEvent, PullEvent
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS installations (
+    id INTEGER PRIMARY KEY, active INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS repository_policies (
+    installation_id INTEGER, repository_id INTEGER,
+    private_opt_in INTEGER NOT NULL DEFAULT 0,
+    auto_publish INTEGER NOT NULL DEFAULT 0,
+    version INTEGER NOT NULL DEFAULT 1, consent TEXT,
+    PRIMARY KEY (installation_id, repository_id)
+);
+CREATE TABLE IF NOT EXISTS deliveries (
+    id TEXT PRIMARY KEY, event TEXT NOT NULL, received REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS review_jobs (
+    id TEXT PRIMARY KEY,
+    installation_id INTEGER NOT NULL, repository_id INTEGER NOT NULL,
+    owner TEXT NOT NULL, repo TEXT NOT NULL, number INTEGER NOT NULL,
+    base_sha TEXT NOT NULL, head_sha TEXT NOT NULL, policy_version INTEGER NOT NULL,
+    status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+    created REAL NOT NULL, lease REAL, report TEXT, review_id INTEGER,
+    UNIQUE (installation_id, repository_id, number, head_sha, policy_version)
+);
+CREATE INDEX IF NOT EXISTS review_jobs_queue ON review_jobs (status, created);
+CREATE TABLE IF NOT EXISTS usage_events (
+    job_id TEXT NOT NULL, model TEXT NOT NULL, usage TEXT NOT NULL
+);
+"""
+
+
+class Store:
+    def __init__(self, path: Path):
+        self.path = path
+
+    @contextmanager
+    def connect(self):
+        db = sqlite3.connect(self.path, timeout=3)
+        db.row_factory = sqlite3.Row
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
+
+    def initialize(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.connect() as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.executescript(SCHEMA)
+
+    def record(
+        self, delivery: str, event: str, payload: PullEvent | InstallationEvent | None
+    ):
+        with self.connect() as db:
+            inserted = db.execute(
+                "INSERT OR IGNORE INTO deliveries VALUES (?, ?, ?)",
+                (delivery, event, time()),
+            ).rowcount
+            if not inserted:
+                return "duplicate"
+            if isinstance(payload, InstallationEvent):
+                self._installation(db, payload)
+            if isinstance(payload, PullEvent):
+                return self._enqueue(db, payload)
+            return "accepted"
+
+    def _installation(self, db, event: InstallationEvent):
+        if event.action not in {"created", "unsuspend", "deleted", "suspend"}:
+            return
+        installation = event.installation.id
+        active = event.action in {"created", "unsuspend"}
+        db.execute(
+            "INSERT INTO installations VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET active=excluded.active",
+            (installation, active),
+        )
+        if not active:
+            db.execute(
+                "UPDATE review_jobs SET status='cancelled' WHERE installation_id=? AND status IN ('queued','running')",
+                (installation,),
+            )
+        if event.action == "deleted":
+            db.execute(
+                "DELETE FROM repository_policies WHERE installation_id=?",
+                (installation,),
+            )
+
+    def _enqueue(self, db, event: PullEvent):
+        repo = event.repository
+        pr = event.pull_request
+        scope = (event.installation.id, repo.id, pr.number)
+        if event.action == "closed":
+            db.execute(
+                """UPDATE review_jobs SET status='cancelled'
+                WHERE installation_id=? AND repository_id=? AND number=? AND status IN ('queued','running')""",
+                scope,
+            )
+            return "cancelled"
+        if event.action not in REVIEW_ACTIONS or pr.draft or pr.state != "open":
+            return "ignored"
+        db.execute("INSERT OR IGNORE INTO installations VALUES (?, 1)", (scope[0],))
+        if not db.execute(
+            "SELECT active FROM installations WHERE id=?", (scope[0],)
+        ).fetchone()[0]:
+            return "ignored"
+        policy = db.execute(
+            "SELECT version FROM repository_policies WHERE installation_id=? AND repository_id=?",
+            scope[:2],
+        ).fetchone()
+        inserted = db.execute(
+            """INSERT OR IGNORE INTO review_jobs
+            (id, installation_id, repository_id, number, owner, repo, base_sha, head_sha,
+             policy_version, status, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)""",
+            (
+                uuid4().hex,
+                *scope,
+                repo.owner.login,
+                repo.name,
+                pr.base.sha,
+                pr.head.sha,
+                policy["version"] if policy else 1,
+                time(),
+            ),
+        ).rowcount
+        return "queued" if inserted else "duplicate"
+
+    def claim(self):
+        now = time()
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                """UPDATE review_jobs SET status=CASE WHEN attempts < 3 THEN 'queued' ELSE 'failed' END
+                WHERE status='running' AND lease < ?""",
+                (now,),
+            )
+            return db.execute(
+                """UPDATE review_jobs SET status='running', attempts=attempts+1, lease=?
+                WHERE id=(SELECT id FROM review_jobs WHERE status='queued' ORDER BY created LIMIT 1)
+                RETURNING *""",
+                (now + 180,),
+            ).fetchone()
+
+    def policy(self, job):
+        with self.connect() as db:
+            return db.execute(
+                """SELECT i.active, COALESCE(p.version, 1) AS version,
+                COALESCE(p.private_opt_in, 0) AS private_opt_in,
+                COALESCE(p.auto_publish, 0) AS auto_publish, p.consent, j.status
+                FROM review_jobs j JOIN installations i ON i.id=j.installation_id
+                LEFT JOIN repository_policies p ON p.installation_id=j.installation_id
+                AND p.repository_id=j.repository_id WHERE j.id=?""",
+                (job["id"],),
+            ).fetchone()
+
+    def finish(self, job, status, report=None, review_id=None):
+        with self.connect() as db:
+            db.execute(
+                """UPDATE review_jobs SET status=?, report=?, review_id=?, lease=NULL
+                WHERE id=? AND status='running' AND attempts=?""",
+                (status, report, review_id, job["id"], job["attempts"]),
+            )
