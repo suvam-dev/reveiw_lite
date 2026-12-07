@@ -1,5 +1,6 @@
 import base64
 import binascii
+from functools import lru_cache
 from pathlib import PurePosixPath
 from urllib.parse import quote
 
@@ -8,6 +9,7 @@ import httpx
 from reviewlite.agent.graph import ReviewInput, safe_text
 from reviewlite.agent.schemas import ContextRequest
 from reviewlite.github.client import GitHub
+from reviewlite.github.context import ContextLookups
 from reviewlite.github.diff import added_lines
 from reviewlite.github.webhooks import PullRequest
 
@@ -64,16 +66,15 @@ def load_source(
         patches[filename] = patch
         anchors[filename] = found
 
-    def read(request: ContextRequest) -> dict[int, str]:
-        filename = request.path
+    @lru_cache(maxsize=12)
+    def read_file(filename: str) -> str | None:
         if (
             not may_read_head
             or not valid_path(filename)
             or PurePosixPath(filename).name.startswith(".env")
             or filename.endswith((".pem", ".key"))
-            or not 0 <= request.end_line - request.start_line < 120
         ):
-            return {}
+            return None
         try:
             data = github.request(
                 "GET",
@@ -87,25 +88,84 @@ def load_source(
                 or data.get("encoding") != "base64"
                 or not 0 <= data.get("size", -1) <= 96_000
             ):
-                return {}
+                return None
             encoded = "".join(data["content"].split())
             if len(encoded) > 128_000:
-                return {}
+                return None
             text = base64.b64decode(encoded, validate=True).decode()
+        except httpx.HTTPStatusError as error:
+            if error.response.status_code in {403, 404}:
+                return None
+            raise
+        except (binascii.Error, UnicodeError):
+            return None
+        if "\x00" in text or not safe_text(text):
+            return None
+        return text
+
+    def read(request: ContextRequest) -> dict[int, str]:
+        if not 0 <= request.end_line - request.start_line < 120:
+            return {}
+        text = read_file(request.path)
+        if text is None:
+            return {}
+        start = request.start_line
+        return dict(enumerate(text.splitlines()[start - 1 : request.end_line], start))
+
+    @lru_cache(maxsize=1)
+    def list_tree() -> dict:
+        if not may_read_head:
+            return {}
+        try:
+            data = github.request(
+                "GET",
+                f"{repo_path}/git/trees/{pr.head.sha}",
+                token,
+                params={"recursive": "1"},
+            ).json()
         except httpx.HTTPStatusError as error:
             if error.response.status_code in {403, 404}:
                 return {}
             raise
-        except (binascii.Error, UnicodeError):
-            return {}
-        if "\x00" in text or not safe_text(text):
-            return {}
-        start = request.start_line
-        return dict(enumerate(text.splitlines()[start - 1 : request.end_line], start))
+        paths = [
+            item["path"]
+            for item in data.get("tree", [])[:3000]
+            if item.get("type") == "blob"
+            and valid_path(item["path"])
+            and safe_text(item["path"])
+        ]
+        return {
+            "paths": paths,
+            "truncated": bool(data.get("truncated"))
+            or len(data.get("tree", [])) > 3000,
+        }
+
+    @lru_cache(maxsize=1)
+    def previous_reviews() -> list[dict]:
+        items = []
+        app_slug = github.settings.github_app_slug
+        if not app_slug:
+            return items
+        for item in github.pages(path + "/comments", token):
+            body = item.get("body") or ""
+            filename = item.get("path") or ""
+            if (
+                (item.get("user") or {}).get("login") == app_slug + "[bot]"
+                and valid_path(filename)
+                and safe_text(filename + "\n" + body)
+            ):
+                headline = body.split("\n", 1)[0][:160]
+                items.append(
+                    {"path": filename, "line": item.get("line"), "headline": headline}
+                )
+            if len(items) >= 30:
+                break
+        return items
 
     metadata = {
         "title": pr.title[:300] if safe_text(pr.title) else "",
         "body": (pr.body or "")[:800] if safe_text(pr.body or "") else "",
         "same_repository_context_available": may_read_head,
     }
-    return ReviewInput(patches, anchors, metadata, read, omitted)
+    lookups = ContextLookups(read_file, list_tree, previous_reviews, patches)
+    return ReviewInput(patches, anchors, metadata, read, omitted, lookups)

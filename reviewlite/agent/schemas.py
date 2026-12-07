@@ -42,9 +42,23 @@ class ContextRequest(BaseModel):
     end_line: int = Field(gt=0)
 
 
+class LookupRequest(BaseModel):
+    tool: Literal[
+        "get_pr_diff",
+        "get_file_tree",
+        "search_code",
+        "get_dependencies",
+        "get_tests",
+        "static_analysis",
+        "get_previous_reviews",
+    ]
+    path: str = Field(max_length=512)
+    symbol: str = Field(max_length=80)
+
+
 class ReviewResponse(BaseModel):
     findings: list[Finding] = Field(max_length=8)
-    context_requests: list[ContextRequest] = Field(max_length=4)
+    context_requests: list[ContextRequest | LookupRequest] = Field(max_length=4)
 
 
 class Verification(BaseModel):
