@@ -20,9 +20,26 @@ class Rate(BaseModel):
     output: float = Field(ge=0, allow_inf_nan=False)
 
 
+class RateTier(Rate):
+    above_input_tokens: int = Field(gt=0)
+
+
 class Pricing(BaseModel):
     version: str = Field(min_length=1)
     rates: dict[str, Rate]
+    tiers: dict[str, list[RateTier]] = Field(default_factory=dict)
+
+    def for_request(self, model: str, input_tokens: int) -> Rate | None:
+        qualifying = [
+            tier
+            for tier in self.tiers.get(model, [])
+            if input_tokens > tier.above_input_tokens
+        ]
+        return (
+            max(qualifying, key=lambda tier: tier.above_input_tokens)
+            if qualifying
+            else self.rates.get(model)
+        )
 
 
 @dataclass
@@ -48,7 +65,7 @@ class Budget:
 
     def check(self, model: str, estimated_input: int) -> Rate:
         limit = 20000 if self.events else 12000
-        rate = self.pricing.rates.get(model)
+        rate = self.pricing.for_request(model, estimated_input)
         if (
             rate is None
             or monotonic() >= self.deadline
@@ -76,6 +93,7 @@ class Budget:
         metadata = metadata or {}
         input_tokens = metadata.get("input_tokens", estimate)
         output_tokens = metadata.get("output_tokens", self.output_limit)
+        rate = self.pricing.for_request(model, input_tokens) or rate
         cached = min(
             input_tokens,
             (metadata.get("input_token_details") or {}).get("cache_read", 0),

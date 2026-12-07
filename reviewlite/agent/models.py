@@ -5,6 +5,7 @@ from time import monotonic
 import httpx
 from google.genai.errors import APIError
 from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_google_genai.chat_models import ChatGoogleGenerativeAIError
 
 from reviewlite.agent.budget import Budget, BudgetExhausted, ProviderFailure
 
@@ -46,14 +47,14 @@ class Gemini:
         rate = self.budget.check(model, measured + 512 if measured else estimate)
         if measured:
             estimate = measured + 512
-        if monotonic() + timeout > self.budget.deadline:
-            raise BudgetExhausted
         adapter = llm.with_structured_output(
             schema, method="json_schema", include_raw=True
         )
         if self.authorized and not self.authorized():
             raise BudgetExhausted
         started = monotonic()
+        if started + timeout > self.budget.deadline:
+            raise BudgetExhausted
         metadata = None
         try:
             result = adapter.invoke([("system", instruction), ("human", payload)])
@@ -63,7 +64,12 @@ class Gemini:
                     "Provider response did not match the review schema"
                 )
             return result["parsed"]
-        except (APIError, httpx.HTTPError, ValueError) as error:
+        except (
+            APIError,
+            ChatGoogleGenerativeAIError,
+            httpx.HTTPError,
+            ValueError,
+        ) as error:
             raise ProviderFailure(type(error).__name__) from None
         finally:
             self.budget.record(model, rate, estimate, metadata, monotonic() - started)
