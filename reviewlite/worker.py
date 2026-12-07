@@ -16,7 +16,7 @@ from reviewlite.config import Settings
 from reviewlite.github.client import GitHub
 from reviewlite.github.publisher import Comment, StalePullRequest, publish
 from reviewlite.github.source import load_source
-from reviewlite.github.webhooks import Repository
+from reviewlite.github.webhooks import Identity, PullEvent, Repository
 from reviewlite.storage import Store
 
 LOGGER = logging.getLogger(__name__)
@@ -83,13 +83,37 @@ def process(store: Store, github: GitHub, job, budget: Budget):
         settings, current, repository.private
     ):
         return "skipped", None, None
+
+    def enqueue_new_head(pr):
+        if pr.head.sha == job["head_sha"] or pr.state != "open" or pr.draft:
+            return
+        source_id = f"head-refresh:{job['id']}:{pr.head.sha}"
+        store.record(
+            source_id,
+            "pull_request",
+            PullEvent(
+                action="synchronize",
+                installation=Identity(id=job["installation_id"]),
+                repository=repository,
+                pull_request=pr,
+            ),
+        )
+
     pr = github.pull(path, token)
     if pr.head.sha != job["head_sha"] or pr.base.sha != job["base_sha"]:
+        enqueue_new_head(pr)
         return "superseded", None, None
     if pr.draft or pr.state != "open":
         return "skipped", None, None
     source = load_source(github, path, token, pr, repository.id)
-    if github.pull(path, token) != pr:
+    refreshed = github.pull(path, token)
+    if (
+        refreshed.head != pr.head
+        or refreshed.base != pr.base
+        or refreshed.state != "open"
+        or refreshed.draft
+    ):
+        enqueue_new_head(refreshed)
         return "superseded", None, None
     current = store.policy(job)
     if (
@@ -148,16 +172,20 @@ def process(store: Store, github: GitHub, job, budget: Budget):
     )
     if result.partial:
         summary += " Review coverage was partial."
-    review_id = publish(
-        github,
-        path,
-        token,
-        pr.head.sha,
-        f"<!-- reviewlite:job:{job['id']} -->",
-        summary,
-        comments,
-        authorized,
-    )
+    try:
+        review_id = publish(
+            github,
+            path,
+            token,
+            pr.head.sha,
+            f"<!-- reviewlite:job:{job['id']} -->",
+            summary,
+            comments,
+            authorized,
+        )
+    except StalePullRequest:
+        enqueue_new_head(github.pull(path, token))
+        return "superseded", report, None
     return status, report, review_id
 
 

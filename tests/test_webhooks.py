@@ -97,3 +97,43 @@ def test_uninstall_removes_jobs_and_usage(tmp_path):
     assert store.record("redelivery", "pull_request", event) == "ignored"
     with store.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM usage_events").fetchone()[0] == 0
+
+
+def test_restarted_worker_recovers_an_expired_lease(tmp_path, monkeypatch):
+    from reviewlite.github.webhooks import PullEvent
+
+    path = tmp_path / "jobs.db"
+    store = Store(path)
+    store.initialize()
+    event = PullEvent.model_validate(
+        {
+            "installation": {"id": 1},
+            "repository": {
+                "id": 2,
+                "name": "sandbox",
+                "owner": {"login": "owner"},
+                "private": False,
+            },
+            "pull_request": {
+                "number": 3,
+                "state": "open",
+                "draft": False,
+                "head": {"sha": "a" * 40},
+                "base": {"sha": "b" * 40},
+            },
+            "action": "opened",
+        }
+    )
+    store.record("first", "pull_request", event)
+    interrupted = store.claim()
+    assert interrupted["attempts"] == 1
+    monkeypatch.setattr("reviewlite.storage.time", lambda: interrupted["lease"] + 1)
+    restarted = Store(path)
+    restarted.initialize()
+    recovered = restarted.claim()
+    assert recovered["id"] == interrupted["id"]
+    assert recovered["attempts"] == 2
+    restarted.finish(interrupted, "failed")
+    assert restarted.report(recovered["id"])["status"] == "running"
+    restarted.finish(recovered, "completed")
+    assert restarted.report(recovered["id"])["status"] == "completed"

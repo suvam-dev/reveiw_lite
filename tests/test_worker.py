@@ -10,13 +10,27 @@ from reviewlite.storage import Store
 from reviewlite.worker import process
 
 
-@pytest.mark.parametrize("private", [False, True])
+@pytest.mark.parametrize(
+    ("private", "consent", "moved"),
+    [
+        (False, False, False),
+        (True, False, False),
+        (True, True, False),
+        (False, False, True),
+    ],
+)
 def test_worker_requires_private_consent_and_validates_dry_run(
-    tmp_path, monkeypatch, private
+    tmp_path, monkeypatch, private, consent, moved
 ):
-    settings = Settings(database_path=tmp_path / "database", flash_model="flash")
+    settings = Settings(
+        database_path=tmp_path / "database",
+        flash_model="flash",
+        allow_private_processing=True,
+    )
     store = Store(settings.database_path)
     store.initialize()
+    if consent:
+        store.set_policy(1, 2, True, False, "Fixture owner consent")
     repository = {
         "id": 2,
         "name": "sandbox",
@@ -46,6 +60,7 @@ def test_worker_requires_private_consent_and_validates_dry_run(
 
     def handler(request):
         assert request.method == "GET"
+        assert request.headers["authorization"] == "Bearer fixture-token"
         path = request.url.path
         paths.append(path)
         if path == "/repos/owner/sandbox":
@@ -60,6 +75,10 @@ def test_worker_requires_private_consent_and_validates_dry_run(
                         "patch": "@@ -0,0 +1 @@\n+total = sum(items[1:])",
                     }
                 ],
+            )
+        if moved:
+            return httpx.Response(
+                200, json={**pull, "head": {"sha": "c" * 40, "repo": {"id": 2}}}
             )
         return httpx.Response(200, json=pull)
 
@@ -111,7 +130,14 @@ def test_worker_requires_private_consent_and_validates_dry_run(
         status, report, review_id = process(store, github, job, budget)
         store.finish(job, status, report, review_id)
         persisted = store.report(job["id"])
-    if private:
+    if moved:
+        assert persisted["status"] == "superseded"
+        with store.connect() as db:
+            queued = db.execute(
+                "SELECT head_sha FROM review_jobs WHERE status='queued'"
+            ).fetchall()
+            assert [row["head_sha"] for row in queued] == ["c" * 40]
+    elif private and not consent:
         assert paths == ["/repos/owner/sandbox"]
         assert persisted["status"] == "skipped"
     else:
