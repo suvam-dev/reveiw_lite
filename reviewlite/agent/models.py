@@ -33,7 +33,7 @@ class Gemini:
             model=model,
             api_key=settings.google_api_key,
             timeout=timeout,
-            max_retries=0,
+            max_retries=1,
             max_output_tokens=self.budget.output_limit,
             temperature=0,
             vertexai=False,
@@ -41,7 +41,17 @@ class Gemini:
         if self.authorized and not self.authorized():
             raise BudgetExhausted
         try:
-            measured = llm.get_num_tokens(serialized)
+            counted = llm.client.models.count_tokens(
+                model=model,
+                contents=serialized,
+                config={
+                    "http_options": {
+                        "timeout": max(1, int(timeout * 1000)),
+                        "retry_options": {"attempts": 1},
+                    }
+                },
+            )
+            measured = counted.total_tokens or 0
         except (APIError, httpx.HTTPError, ValueError):
             measured = 0
         rate = self.budget.check(model, measured + 512 if measured else estimate)
