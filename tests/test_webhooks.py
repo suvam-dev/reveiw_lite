@@ -57,3 +57,43 @@ def test_signed_deliveries_are_durable_deduplicated_and_cancelled(tmp_path):
         assert deliver("close").json() == {"status": "cancelled"}
         store.finish(job, "completed")
         assert store.policy(job)["status"] == "cancelled"
+
+
+def test_uninstall_removes_jobs_and_usage(tmp_path):
+    from reviewlite.github.webhooks import InstallationEvent, PullEvent
+
+    store = Store(tmp_path / "jobs.db")
+    store.initialize()
+    event = PullEvent.model_validate(
+        {
+            "installation": {"id": 1},
+            "repository": {
+                "id": 2,
+                "name": "sandbox",
+                "owner": {"login": "owner"},
+                "private": False,
+            },
+            "pull_request": {
+                "number": 3,
+                "state": "open",
+                "draft": False,
+                "head": {"sha": "a" * 40},
+                "base": {"sha": "b" * 40},
+            },
+            "action": "opened",
+        }
+    )
+    assert store.record("open", "pull_request", event) == "queued"
+    job = store.claim()
+    store.finish(job, "completed", usage=[{"model": "fixture"}])
+    assert store.report(job["id"])["usage"] == [{"model": "fixture"}]
+    store.record(
+        "uninstall",
+        "installation",
+        InstallationEvent(action="deleted", installation=event.installation),
+    )
+    store.finish(job, "completed", usage=[{"model": "late worker"}])
+    assert store.report(job["id"]) is None
+    assert store.record("redelivery", "pull_request", event) == "ignored"
+    with store.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM usage_events").fetchone()[0] == 0

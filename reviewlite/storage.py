@@ -11,6 +11,9 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS installations (
     id INTEGER PRIMARY KEY, active INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS installation_dispatch (
+    installation_id INTEGER PRIMARY KEY, started REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS repository_policies (
     installation_id INTEGER, repository_id INTEGER,
     private_opt_in INTEGER NOT NULL DEFAULT 0,
@@ -34,6 +37,7 @@ CREATE INDEX IF NOT EXISTS review_jobs_queue ON review_jobs (status, created);
 CREATE TABLE IF NOT EXISTS usage_events (
     job_id TEXT NOT NULL, model TEXT NOT NULL, usage TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS usage_events_jobid ON usage_events (job_id);
 """
 
 
@@ -56,6 +60,7 @@ class Store:
         with self.connect() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(SCHEMA)
+        self.prune()
 
     def record(
         self, delivery: str, event: str, payload: PullEvent | InstallationEvent | None
@@ -88,6 +93,17 @@ class Store:
                 (installation,),
             )
         if event.action == "deleted":
+            db.execute(
+                "DELETE FROM usage_events WHERE job_id IN (SELECT id FROM review_jobs WHERE installation_id=?)",
+                (installation,),
+            )
+            db.execute(
+                "DELETE FROM review_jobs WHERE installation_id=?", (installation,)
+            )
+            db.execute(
+                "DELETE FROM installation_dispatch WHERE installation_id=?",
+                (installation,),
+            )
             db.execute(
                 "DELETE FROM repository_policies WHERE installation_id=?",
                 (installation,),
@@ -141,12 +157,22 @@ class Store:
                 WHERE status='running' AND lease < ?""",
                 (now,),
             )
-            return db.execute(
+            job = db.execute(
                 """UPDATE review_jobs SET status='running', attempts=attempts+1, lease=?
-                WHERE id=(SELECT id FROM review_jobs WHERE status='queued' ORDER BY created LIMIT 1)
+                WHERE id=(SELECT j.id FROM review_jobs j JOIN installations i ON i.id=j.installation_id
+                          LEFT JOIN installation_dispatch d ON d.installation_id=j.installation_id
+                          WHERE j.status='queued' AND i.active AND COALESCE(d.started,0) <= ?
+                          ORDER BY j.created LIMIT 1)
                 RETURNING *""",
-                (now + 180,),
+                (now + 180, now - 5),
             ).fetchone()
+            if job:
+                db.execute(
+                    """INSERT INTO installation_dispatch VALUES (?, ?)
+                    ON CONFLICT(installation_id) DO UPDATE SET started=excluded.started""",
+                    (job["installation_id"], now),
+                )
+            return job
 
     def policy(self, job):
         with self.connect() as db:
@@ -168,10 +194,16 @@ class Store:
                 (status, report, review_id, job["id"], job["attempts"]),
             )
 
-            db.executemany(
-                "INSERT INTO usage_events VALUES (?, ?, ?)",
-                [(job["id"], event["model"], json.dumps(event)) for event in usage],
-            )
+            if (
+                usage
+                and db.execute(
+                    "SELECT 1 FROM review_jobs WHERE id=?", (job["id"],)
+                ).fetchone()
+            ):
+                db.executemany(
+                    "INSERT INTO usage_events VALUES (?, ?, ?)",
+                    [(job["id"], event["model"], json.dumps(event)) for event in usage],
+                )
 
     def set_policy(
         self,
@@ -184,8 +216,8 @@ class Store:
         with self.connect() as db:
             db.execute(
                 """INSERT INTO repository_policies
-                    (installation_id, repository_id, private_opt_in, auto_publish, consent)
-                VALUES (?, ?, ?, ?, ?)
+                    (installation_id, repository_id, private_opt_in, auto_publish, consent, version)
+                VALUES (?, ?, ?, ?, ?, 2)
                 ON CONFLICT (installation_id, repository_id) DO UPDATE SET
                     private_opt_in=excluded.private_opt_in, auto_publish=excluded.auto_publish,
                     consent=excluded.consent, version=repository_policies.version+1""",
@@ -211,3 +243,13 @@ class Store:
                 )
             ]
             return summary
+
+    def prune(self):
+        cutoff = time() - 30 * 86400
+        old_jobs = "SELECT id FROM review_jobs WHERE created < ? AND status NOT IN ('queued','running')"
+        with self.connect() as db:
+            db.execute("DELETE FROM deliveries WHERE received < ?", (cutoff,))
+            db.execute(
+                f"DELETE FROM usage_events WHERE job_id IN ({old_jobs})", (cutoff,)
+            )
+            db.execute(f"DELETE FROM review_jobs WHERE id IN ({old_jobs})", (cutoff,))

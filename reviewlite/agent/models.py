@@ -1,4 +1,5 @@
 import json
+from collections.abc import Callable
 from time import monotonic
 
 import httpx
@@ -9,8 +10,9 @@ from reviewlite.agent.budget import Budget, BudgetExhausted, ProviderFailure
 
 
 class Gemini:
-    def __init__(self, budget: Budget):
+    def __init__(self, budget: Budget, authorized: Callable[[], bool] | None = None):
         self.budget = budget
+        self.authorized = authorized
 
     def invoke(self, model, schema, instruction, data):
         settings = self.budget.settings
@@ -35,6 +37,8 @@ class Gemini:
             temperature=0,
             vertexai=False,
         )
+        if self.authorized and not self.authorized():
+            raise BudgetExhausted
         try:
             measured = llm.get_num_tokens(serialized)
         except (APIError, httpx.HTTPError, ValueError):
@@ -47,6 +51,8 @@ class Gemini:
         adapter = llm.with_structured_output(
             schema, method="json_schema", include_raw=True
         )
+        if self.authorized and not self.authorized():
+            raise BudgetExhausted
         started = monotonic()
         metadata = None
         try:

@@ -5,6 +5,7 @@ import logging
 import re
 from dataclasses import asdict
 from threading import Event
+from time import monotonic
 
 import httpx
 
@@ -96,7 +97,15 @@ def process(store: Store, github: GitHub, job, budget: Budget):
         or current["version"] != job["policy_version"]
     ):
         return "skipped", None, None
-    result = review(source, Gemini(budget), budget)
+
+    def still_authorized():
+        policy = store.policy(job)
+        return (
+            can_process(settings, policy, current_repo().private)
+            and policy["version"] == job["policy_version"]
+        )
+
+    result = review(source, Gemini(budget, still_authorized), budget)
     status = "partial" if result.partial else "completed"
     # Persist counts and usage, keeping model output and private source in memory.
     report = json.dumps(
@@ -176,12 +185,17 @@ def run_worker(settings: Settings, store: Store, stop: Event, active: Event):
     with httpx.Client(timeout=8) as client:
         github = GitHub(settings, client)
         active.set()
+        next_prune = monotonic() + 3600
         try:
             while not stop.is_set():
+                if monotonic() >= next_prune:
+                    store.prune()
+                    next_prune = monotonic() + 3600
                 if not (job := store.claim()):
                     stop.wait(0.5)
                     continue
                 budget = Budget(settings, pricing)
+                github.deadline = budget.deadline
                 try:
                     status, report, review_id = process(store, github, job, budget)
                 except StalePullRequest:

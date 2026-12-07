@@ -67,3 +67,21 @@ def test_publisher_anchors_comment_and_rechecks_head(changed):
             assert all(request.method == "GET" for request in requests)
         else:
             assert publish(*args) == 99
+
+
+def test_rate_limit_retries_reads_only():
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        limited = request.method == "POST" or len(requests) == 1
+        if limited:
+            return httpx.Response(429, headers={"retry-after": "0"})
+        return httpx.Response(200, json={"id": 1})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        github = GitHub(Settings(), client)
+        assert github.request("GET", "/test", "token").json() == {"id": 1}
+        with pytest.raises(httpx.HTTPStatusError):
+            github.request("POST", "/test", "token")
+    assert [request.method for request in requests] == ["GET", "GET", "POST"]

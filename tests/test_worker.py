@@ -64,7 +64,7 @@ def test_worker_requires_private_consent_and_validates_dry_run(
         return httpx.Response(200, json=pull)
 
     class Model:
-        def __init__(self, budget):
+        def __init__(self, budget, authorized=None):
             pass
 
         def invoke(self, route, schema, instruction, data):
