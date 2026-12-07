@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 
 import httpx
@@ -25,6 +26,7 @@ def publish(
     marker: str,
     summary: str,
     comments: list[Comment],
+    authorized: Callable[[], bool] | None = None,
 ) -> int:
     endpoint = path + "/reviews"
     # Only accept reconciliation markers belonging to the authenticated app.
@@ -47,7 +49,12 @@ def publish(
     if existing := reconcile():
         return existing
     pr = github.pull(path, token)
-    if pr.head.sha != head or pr.draft or pr.state != "open":
+    if (
+        pr.head.sha != head
+        or pr.draft
+        or pr.state != "open"
+        or (authorized is not None and not authorized())
+    ):
         raise StalePullRequest
     try:
         response = github.request(

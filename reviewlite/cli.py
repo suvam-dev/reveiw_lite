@@ -9,6 +9,7 @@ from reviewlite.github.client import GitHub
 from reviewlite.github.diff import added_lines
 from reviewlite.github.publisher import Comment, StalePullRequest, publish
 from reviewlite.github.webhooks import Repository
+from reviewlite.storage import Store
 
 
 def smoke(github: GitHub, args) -> dict:
@@ -77,7 +78,45 @@ def main():
     )
     check.add_argument("--private-consent", action="store_true")
     check.add_argument("--publish", action="store_true")
+    policy = commands.add_parser(
+        "policy", help="Record repository owner consent and publication policy"
+    )
+    policy.add_argument("installation", type=int)
+    policy.add_argument("repository_id", type=int)
+    policy.add_argument("--allow-private", action="store_true")
+    policy.add_argument("--auto-publish", action="store_true")
+    policy.add_argument(
+        "--consent", help="Reference to the repository owner's authorization"
+    )
+    report = commands.add_parser("report", help="Read a local worker report")
+    report.add_argument("job_id")
     args = parser.parse_args()
+    if args.command in {"policy", "report"}:
+        store = Store(Settings().database_path)
+        store.initialize()
+        if args.command == "report":
+            result = store.report(args.job_id)
+            if result is None:
+                parser.exit(1, "Job not found.\n")
+            print(json.dumps(result, indent=2))
+        else:
+            if (args.allow_private or args.auto_publish) and not (
+                args.consent or ""
+            ).strip():
+                parser.error(
+                    "Enabling private processing or publishing requires --consent"
+                )
+            if args.installation < 1 or args.repository_id < 1:
+                parser.error("Installation and repository IDs must be positive")
+            store.set_policy(
+                args.installation,
+                args.repository_id,
+                args.allow_private,
+                args.auto_publish,
+                args.consent or "",
+            )
+            print("Policy saved.")
+        return
     if args.line is not None and not args.path:
         parser.error("--line requires --path")
     if args.suggestion is not None and (

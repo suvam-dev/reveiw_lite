@@ -25,10 +25,13 @@ class Repository(Identity):
 
 class Revision(BaseModel):
     sha: Sha
+    repo: Identity | None = None
 
 
 class PullRequest(BaseModel):
     number: PositiveInt
+    title: str = ""
+    body: str | None = None
     draft: StrictBool
     state: str
     head: Revision

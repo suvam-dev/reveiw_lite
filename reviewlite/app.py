@@ -1,5 +1,6 @@
 from contextlib import asynccontextmanager
 from functools import partial
+from threading import Event, Thread
 
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import ValidationError
@@ -8,16 +9,27 @@ from starlette.concurrency import run_in_threadpool
 from reviewlite.config import Settings
 from reviewlite.github.webhooks import InstallationEvent, PullEvent, valid_signature
 from reviewlite.storage import Store
+from reviewlite.worker import run_worker
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings()
     store = Store(settings.database_path)
+    active = Event()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         await run_in_threadpool(store.initialize)
-        yield
+        stop = Event()
+        worker = Thread(
+            target=run_worker, args=(settings, store, stop, active), daemon=True
+        )
+        worker.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            await run_in_threadpool(worker.join, 10)
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -28,7 +40,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/readyz")
     def ready():
         if (
-            not settings.github_webhook_secret
+            not active.is_set()
+            or not settings.github_webhook_secret
             or not settings.github_webhook_secret.get_secret_value()
         ):
             raise HTTPException(503, "Not ready")

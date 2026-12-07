@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
@@ -159,10 +160,54 @@ class Store:
                 (job["id"],),
             ).fetchone()
 
-    def finish(self, job, status, report=None, review_id=None):
+    def finish(self, job, status, report=None, review_id=None, usage=()):
         with self.connect() as db:
             db.execute(
                 """UPDATE review_jobs SET status=?, report=?, review_id=?, lease=NULL
                 WHERE id=? AND status='running' AND attempts=?""",
                 (status, report, review_id, job["id"], job["attempts"]),
             )
+
+            db.executemany(
+                "INSERT INTO usage_events VALUES (?, ?, ?)",
+                [(job["id"], event["model"], json.dumps(event)) for event in usage],
+            )
+
+    def set_policy(
+        self,
+        installation: int,
+        repository: int,
+        private: bool,
+        publish: bool,
+        consent: str,
+    ):
+        with self.connect() as db:
+            db.execute(
+                """INSERT INTO repository_policies
+                    (installation_id, repository_id, private_opt_in, auto_publish, consent)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT (installation_id, repository_id) DO UPDATE SET
+                    private_opt_in=excluded.private_opt_in, auto_publish=excluded.auto_publish,
+                    consent=excluded.consent, version=repository_policies.version+1""",
+                (installation, repository, private, publish, consent),
+            )
+
+    def report(self, job_id: str):
+        with self.connect() as db:
+            result = db.execute(
+                "SELECT id, status, attempts, report, review_id FROM review_jobs WHERE id=?",
+                (job_id,),
+            ).fetchone()
+            if result is None:
+                return None
+            summary = dict(result)
+            summary["report"] = (
+                json.loads(summary["report"]) if summary["report"] else None
+            )
+            summary["usage"] = [
+                json.loads(row["usage"])
+                for row in db.execute(
+                    "SELECT usage FROM usage_events WHERE job_id=?", (job_id,)
+                )
+            ]
+            return summary
