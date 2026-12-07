@@ -8,6 +8,7 @@ from time import monotonic
 from reviewlite.agent.budget import Budget, Pricing
 from reviewlite.agent.graph import ReviewInput, review
 from reviewlite.agent.models import Gemini
+from reviewlite.agent.schemas import ContextRequest
 from reviewlite.config import Settings
 from reviewlite.github.diff import added_lines
 
@@ -23,7 +24,15 @@ def run_case(case, strategy, settings, pricing):
     code = case["code"].splitlines()
     path = case["path"]
     patch = f"@@ -0,0 +1,{len(code)} @@\n" + "\n".join("+" + line for line in code)
-    snapshot = {path: case["code"], **case.get("related", {})}
+    related = case.get("related", {})
+    snapshot = {path: case["code"], **related}
+    fixed_context = tuple(
+        ContextRequest(
+            path=filename, start_line=1, end_line=min(120, len(text.splitlines()))
+        )
+        for filename, text in related.items()
+        if text.strip()
+    )
 
     def read(request):
         start = request.start_line
@@ -39,13 +48,19 @@ def run_case(case, strategy, settings, pricing):
     budget = Budget(settings, pricing)
     started = monotonic()
     result = review(
-        ReviewInput({path: patch}, {path: added_lines(patch)}, {}, read),
+        ReviewInput(
+            {path: patch},
+            {path: added_lines(patch)},
+            {"body": case.get("description", "")},
+            read,
+            fixed_context=fixed_context,
+        ),
         Gemini(budget),
         budget,
         strategy,
     )
     elapsed = monotonic() - started
-    if not budget.events:
+    if not budget.events or not result.reviewed:
         raise ValueError(f"No inference was run for {strategy}/{case['id']}")
     matches = [
         item
@@ -93,6 +108,12 @@ def summarize(rows):
         "escalation_rate": ratio(sum(row["escalated"] for row in rows), len(rows)),
         "input_tokens": sum(
             item["input_tokens"] for row in rows for item in row["usage"]
+        ),
+        "cached_input_tokens": sum(
+            item["cached_tokens"] for row in rows for item in row["usage"]
+        ),
+        "reported_reasoning_tokens": sum(
+            item["reasoning_tokens"] or 0 for row in rows for item in row["usage"]
         ),
         "output_tokens": sum(
             item["output_tokens"] for row in rows for item in row["usage"]

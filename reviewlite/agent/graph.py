@@ -56,6 +56,7 @@ class ReviewInput:
     read_context: Callable[[ContextRequest], dict[int, str]]
     omitted: int = 0
     lookup: Callable[[LookupRequest], object] | None = None
+    fixed_context: tuple[ContextRequest, ...] = ()
 
 
 @dataclass
@@ -105,6 +106,10 @@ def review(
         size += patch_size
     if batch:
         batches.append(batch)
+
+    if strategy in {"baseline", "context"} and len(batches) > 1:
+        omitted += sum(map(len, batches[1:]))
+        batches = batches[:1]
 
     def retrieve(requests):
         nonlocal tool_calls, context_bytes, rounds
@@ -157,6 +162,7 @@ def review(
                     )
                     for path in state["batch"]
                 ]
+                + list(source.fixed_context)
             )
         try:
             response = model.invoke(
