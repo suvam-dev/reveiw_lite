@@ -3,6 +3,7 @@ import html
 import json
 import logging
 import re
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import asdict
 from threading import Event
 from time import monotonic
@@ -285,6 +286,27 @@ def process(store: Store, github: GitHub, job, budget: Budget):
     return status, report, review_id
 
 
+def _run_job(settings: Settings, store: Store, pricing: Pricing, job):
+    budget = Budget(settings, pricing)
+    with httpx.Client(timeout=8) as client:
+        github = GitHub(settings, client)
+        github.deadline = budget.deadline
+        try:
+            status, report, review_id = process(store, github, job, budget)
+        except StalePullRequest:
+            status, report, review_id = "superseded", None, None
+        except Exception as exc:  # noqa: BLE001 - isolate each job from worker failure
+            LOGGER.warning("Review failed (%s)", type(exc).__name__)
+            status, report, review_id = "failed", None, None
+    store.finish(
+        job,
+        status,
+        report,
+        review_id,
+        [asdict(item) for item in budget.events],
+    )
+
+
 def run_worker(settings: Settings, store: Store, stop: Event, active: Event):
     if not (
         settings.github_app_id
@@ -306,33 +328,25 @@ def run_worker(settings: Settings, store: Store, stop: Event, active: Event):
         LOGGER.error("Review worker configuration is invalid")
         return
 
-    with httpx.Client(timeout=8) as client:
-        github = GitHub(settings, client)
-        active.set()
-        next_prune = monotonic() + 3600
-        try:
+    max_workers = settings.worker_concurrency
+    active.set()
+    next_prune = monotonic() + 3600
+    pending: set[Future] = set()
+    try:
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
             while not stop.is_set():
+                pending = {f for f in pending if not f.done()}
                 if monotonic() >= next_prune:
                     store.prune()
                     next_prune = monotonic() + 3600
-                if not (job := store.claim()):
-                    stop.wait(0.5)
-                    continue
-                budget = Budget(settings, pricing)
-                github.deadline = budget.deadline
-                try:
-                    status, report, review_id = process(store, github, job, budget)
-                except StalePullRequest:
-                    status, report, review_id = "superseded", None, None
-                except Exception as exc:  # noqa: BLE001 - isolate each job from worker failure
-                    LOGGER.warning("Review failed (%s)", type(exc).__name__)
-                    status, report, review_id = "failed", None, None
-                store.finish(
-                    job,
-                    status,
-                    report,
-                    review_id,
-                    [asdict(item) for item in budget.events],
-                )
-        finally:
-            active.clear()
+                while len(pending) < max_workers and not stop.is_set():
+                    job = store.claim()
+                    if not job:
+                        break
+                    pending.add(executor.submit(_run_job, settings, store, pricing, job))
+                if pending and (len(pending) >= max_workers or not stop.is_set()):
+                    wait(pending, timeout=0.25, return_when=FIRST_COMPLETED)
+                else:
+                    stop.wait(0.25)
+    finally:
+        active.clear()
