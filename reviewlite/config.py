@@ -34,3 +34,4 @@ class Settings(BaseSettings):
     max_tool_calls: int = Field(default=8, ge=0, le=8)
     max_estimated_cost_usd: float = Field(default=0.10, gt=0, allow_inf_nan=False)
     max_prs_per_account: int = Field(default=15, gt=0)
+    worker_concurrency: int = Field(default=6, ge=1, le=20)

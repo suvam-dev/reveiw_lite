@@ -144,3 +144,75 @@ def test_worker_requires_private_consent_and_validates_dry_run(
         assert persisted["status"] == "completed"
         assert persisted["report"]["findings"] == 1
         assert persisted["review_id"] is None
+
+
+def test_run_worker_processes_installations_in_parallel(tmp_path, monkeypatch):
+    from threading import Barrier, Event, Thread
+
+    from reviewlite.github.webhooks import PullEvent
+    from reviewlite.worker import run_worker
+
+    pricing_path = tmp_path / "pricing.json"
+    pricing_path.write_text(
+        '{"version":"test","rates":{"flash":{"input":1,"cached_input":1,"output":1}}}'
+    )
+    key_path = tmp_path / "key.pem"
+    key_path.write_text("unused")
+    store = Store(tmp_path / "jobs.db")
+    store.initialize()
+    for inst_id in (1, 2):
+        store.record(
+            f"d-{inst_id}",
+            "pull_request",
+            PullEvent.model_validate(
+                {
+                    "installation": {"id": inst_id},
+                    "repository": {
+                        "id": 10 + inst_id,
+                        "name": "repo",
+                        "owner": {"login": "owner"},
+                        "private": False,
+                    },
+                    "pull_request": {
+                        "number": 1,
+                        "state": "open",
+                        "draft": False,
+                        "head": {"sha": "a" * 40},
+                        "base": {"sha": "b" * 40},
+                    },
+                    "action": "opened",
+                }
+            ),
+        )
+
+    barrier = Barrier(2, timeout=3)
+
+    def parallel_process(st, gh, job, budget):
+        barrier.wait()
+        return "completed", '{"reviewed": 1}', None
+
+    monkeypatch.setattr("reviewlite.worker.process", parallel_process)
+    settings = Settings(
+        database_path=tmp_path / "jobs.db",
+        github_app_id=1,
+        github_app_private_key_path=key_path,
+        groq_api_key="test-key",
+        flash_model="flash",
+        model_pricing_json_path=pricing_path,
+        worker_concurrency=4,
+    )
+    stop = Event()
+    active = Event()
+    t = Thread(target=run_worker, args=(settings, store, stop, active), daemon=True)
+    t.start()
+    assert active.wait(timeout=2)
+    for _ in range(40):
+        jobs = store.recent_jobs(2)
+        if len(jobs) == 2 and all(j["status"] == "completed" for j in jobs):
+            break
+        stop.wait(0.05)
+    stop.set()
+    t.join(timeout=3)
+    jobs = store.recent_jobs(2)
+    assert len(jobs) == 2
+    assert all(j["status"] == "completed" for j in jobs)
