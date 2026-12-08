@@ -193,7 +193,7 @@ def run_worker(settings: Settings, store: Store, stop: Event, active: Event):
     if not (
         settings.github_app_id
         and settings.github_app_private_key_path
-        and settings.google_api_key
+        and (settings.google_api_key or settings.groq_api_key)
         and settings.flash_model
         and settings.model_pricing_json_path
     ):

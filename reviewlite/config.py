@@ -20,6 +20,7 @@ class Settings(BaseSettings):
     max_webhook_bytes: int = 2 * 1024 * 1024
 
     google_api_key: SecretStr | None = None
+    groq_api_key: SecretStr | None = None
     flash_model: str = ""
     pro_model: str = ""
     model_pricing_json_path: Path | None = None

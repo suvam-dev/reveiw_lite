@@ -67,7 +67,7 @@ def smoke(github: GitHub, args) -> dict:
 def dry_review(github: GitHub, args):
     settings = github.settings
     if (
-        not settings.google_api_key
+        (not settings.google_api_key and not settings.groq_api_key)
         or not settings.flash_model
         or not settings.model_pricing_json_path
     ):
