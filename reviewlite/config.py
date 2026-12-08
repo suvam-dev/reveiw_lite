@@ -30,7 +30,7 @@ class Settings(BaseSettings):
     max_output_tokens_per_pr: int = Field(default=8000, gt=0)
     max_model_calls: int = Field(default=5, gt=0, le=5)
     max_pro_calls: int = Field(default=1, ge=0, le=1)
-    max_context_rounds: int = Field(default=3, ge=0, le=3)
+    max_context_rounds: int = Field(default=1, ge=0, le=3)
     max_tool_calls: int = Field(default=8, ge=0, le=8)
     max_estimated_cost_usd: float = Field(default=0.10, gt=0, allow_inf_nan=False)
     max_prs_per_account: int = Field(default=15, gt=0)
