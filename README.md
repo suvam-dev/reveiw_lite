@@ -1,71 +1,211 @@
 # ReviewLite
 
-ReviewLite is a Python GitHub App service that reviews pull requests with a bounded Flash and Pro workflow. It verifies signed webhooks, queues work in SQLite, and uses the GitHub App installation token for a single repository. It starts in dry-run mode. When publishing is authorized, it posts one grouped review with comments on verified added lines.
+ReviewLite is a self-hosted Python GitHub App service that performs automated, cost-bounded pull request reviews. Built with FastAPI, LangGraph, and SQLite, it verifies signed GitHub webhooks, queues jobs locally, and posts a single grouped review with inline comments anchored to verified added lines.
 
-## Run locally
+## ⚙️ How It Works
 
-Use Python 3.11 or later and [uv](https://docs.astral.sh/uv/).
+1. 📥 **Webhook & Queueing** — GitHub sends signed events to `POST /webhooks/github`. By default, ReviewLite queues jobs in SQLite for open, non-draft PRs when they are opened, reopened, marked ready for review, or updated with new commits.
+2. ⚡ **Adaptive Two-Tier Review** — A background worker processes up to six review jobs concurrently by default. Each job runs a bounded **Flash → Pro** workflow:
+   - A fast, low-cost **Flash** model inspects the diff and can request bounded context-gathering rounds from the repository.
+   - Only when needed does it escalate to a **Pro** model (capped by `MAX_PRO_CALLS`).
+3. 🛡️ **Safety-First Publishing** — ReviewLite starts in **dry-run mode** (`AUTO_PUBLISH=false`, `ALLOW_PRIVATE_PROCESSING=false`). Publishing to GitHub and sending private repository code to an LLM provider each require explicit global configuration **and** per-repository policy consent.
+4. 📊 **Web Dashboard** — A built-in UI at `GET /` lets you monitor recent review jobs, manually trigger a review, and check PR review status.
+
+---
+
+## 🚀 Quick Start (Local)
+
+Requires **Python 3.11+** and [uv](https://docs.astral.sh/uv/).
 
 ```sh
 uv sync --locked
 cp .env.example .env
+# Edit .env with your GitHub App and model provider settings (see Configuration below)
 uv run uvicorn reviewlite.app:create_app --factory --workers 1
 ```
 
-Set the GitHub App ID, slug, private key path and webhook secret in `.env`. Keep the key outside the repository or mount it as a secret file. Set the Google API key, Flash and Pro model IDs, and the path to a model pricing JSON file. Check the model IDs available to your account and the rates for its tier. The pricing file uses this format, with rates in USD per million tokens. Replace the placeholders with your actual model IDs and rates. If a model changes rates at an input threshold, add a `tiers` object keyed by model ID. Each entry is a list of rate objects with an additional `above_input_tokens` field.
+Run one Uvicorn process with `--workers 1` so the background worker and SQLite queue stay coordinated. Set `WORKER_CONCURRENCY` to control how many review jobs that process runs at once.
+
+### 🐳 Docker
+
+The container listens on port `8000`. Mount a volume at `/data` and set `DATABASE_PATH` explicitly because the local `.env` can override the image default. Set `GITHUB_APP_PRIVATE_KEY_PATH` and `MODEL_PRICING_JSON_PATH` in `.env` to `/config/github-app.pem` and `/config/pricing.json`. Place those files in a local directory readable by the container user and substitute its absolute path below.
+
+```sh
+docker build -t reviewlite .
+docker run -p 8000:8000 --env-file .env \
+  -e DATABASE_PATH=/data/reviewlite.db \
+  -v reviewlite_data:/data \
+  -v /absolute/path/to/reviewlite-config:/config:ro \
+  reviewlite
+```
+
+### 🩺 Health Endpoints
+
+- `GET /healthz` — Returns `{"status": "ok"}` once the HTTP server is up.
+- `GET /readyz` — Returns `{"status": "ok"}` once the background worker is active and `GITHUB_WEBHOOK_SECRET` is configured (otherwise `503`).
+
+---
+
+## 🔧 Configuration
+
+Copy `.env.example` to `.env` and configure the following variables:
+
+### 🔑 GitHub App
+
+| Variable | Description |
+| --- | --- |
+| `GITHUB_APP_ID` | Numeric GitHub App ID |
+| `GITHUB_APP_SLUG` | GitHub App URL slug |
+| `GITHUB_APP_PRIVATE_KEY_PATH` | Path to the App `.pem` private key (keep outside the repo or mount as a secret) |
+| `GITHUB_WEBHOOK_SECRET` | Shared secret used to verify webhook payloads |
+| `GITHUB_API_VERSION` | GitHub REST API version (default: `2026-03-10`) |
+
+### 💲 Model Provider & Pricing
+
+ReviewLite supports **Google Gemini** (`GOOGLE_API_KEY`) and **Groq** (`GROQ_API_KEY` for non-Gemini model IDs).
+
+| Variable | Description |
+| --- | --- |
+| `GOOGLE_API_KEY` | API key for Gemini models |
+| `GROQ_API_KEY` | Optional API key for Groq-hosted models |
+| `FLASH_MODEL` | Model ID for the initial fast pass |
+| `PRO_MODEL` | Model ID for escalated deep review |
+| `MODEL_PRICING_JSON_PATH` | Path to a JSON file defining token rates (USD per 1M tokens) |
+
+Example pricing JSON file:
 
 ```json
 {
   "version": "account-price-sheet-date",
   "rates": {
-    "FLASH_MODEL_ID": {"input": 0, "cached_input": 0, "output": 0},
-    "PRO_MODEL_ID": {"input": 0, "cached_input": 0, "output": 0}
+    "FLASH_MODEL_ID": { "input": 0, "cached_input": 0, "output": 0 },
+    "PRO_MODEL_ID": { "input": 0, "cached_input": 0, "output": 0 }
   }
 }
 ```
 
-The service responds to `GET /healthz` on startup. `GET /readyz` returns success once the configured worker starts. Keep a single service worker and mount persistent storage at the directory containing `DATABASE_PATH`. The supplied Dockerfile uses port 8000 and a `/data` volume. Use an HTTPS entry point or a trusted temporary HTTPS tunnel for GitHub delivery.
+If a model's pricing changes above a token threshold, add a `tiers` object keyed by model ID containing a list of rate objects with an `above_input_tokens` field.
 
-## Install and test the GitHub App
+### 🛡️ Safety, Publishing & Budgets
 
-1. [Register a GitHub App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app). Set its webhook URL to your HTTPS endpoint followed by `/webhooks/github`, and set the same secret in GitHub and `.env`.
-2. Grant Contents read and Pull requests write. Subscribe to pull request and installation events. Install the app only on test repositories you control. The [public fixture PR](https://github.com/suvam-dev/reviewlite-integration-public/pull/1) and [private fixture PR](https://github.com/suvam-dev/reviewlite-integration-private/pull/1) contain the same two-line synthetic example.
-3. Run the smoke command with the numeric installation and repository IDs. The public fixture repository ID is `1487417449` and the private fixture repository ID is `1487417666`. The default prints the selected line and commit without posting. On the synthetic fixture, add `--publish` to submit the review from the app. Add `--private-consent` only when the repository owner has authorized the private smoke test, and enable `ALLOW_PRIVATE_PROCESSING=true` for that private test.
+| Variable | Default | Description |
+| --- | --- | --- |
+| `DATABASE_PATH` | `./data/reviewlite.db` | SQLite database file path |
+| `ALLOW_PRIVATE_PROCESSING` | `false` | Global gate allowing private repo code to be sent to the model provider |
+| `AUTO_PUBLISH` | `false` | Global gate allowing reviews to be posted to GitHub automatically |
+| `AUTO_REVIEW_ON_PR` | `true` | Automatically enqueue reviews when PR webhooks arrive |
+| `PUBLIC_BASE_URL` | `http://127.0.0.1:8000` | Public base URL for links generated by the service |
+| `MAX_INPUT_TOKENS_PER_PR` | `40000` | Maximum input tokens per PR review |
+| `MAX_OUTPUT_TOKENS_PER_PR` | `8000` | Maximum output tokens per PR review |
+| `MAX_MODEL_CALLS` | `5` | Maximum total LLM calls per PR (1–5) |
+| `MAX_PRO_CALLS` | `1` | Maximum Pro model escalations per PR (0–1) |
+| `MAX_CONTEXT_ROUNDS` | `1` | Maximum context-fetching rounds (0–3; `.env.example` sets `3`) |
+| `MAX_TOOL_CALLS` | `8` | Maximum tool calls per review (0–8) |
+| `MAX_ESTIMATED_COST_USD` | `0.10` | Estimated cost cap per PR in USD |
+| `MAX_PRS_PER_ACCOUNT` | `15` | Maximum distinct PRs per installation with a queued, running, completed, or partial review |
+| `WORKER_CONCURRENCY` | `6` | Maximum simultaneous review jobs in the background worker (1–20) |
+
+---
+
+## 🔌 Setting Up the GitHub App
+
+1. [Register a GitHub App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app).
+2. Set the **Webhook URL** to `https://<your-domain>/webhooks/github` (use an HTTPS endpoint or a trusted HTTPS tunnel for local testing) and set the same **Webhook secret** in both GitHub and `.env`.
+3. Under **Permissions**, grant:
+   - **Contents**: Read-only
+   - **Pull requests**: Read & write
+4. Under **Subscribe to events**, select **Pull request** and **Installation**.
+5. Install the app on test repositories you control. Open or reopen a non-draft PR to test automatic queueing, then check its status on the dashboard.
+
+To trigger reviews from PR comments, also subscribe to **Issue comment** events. Comment with `/review`, `@reviewlite`, or your configured app mention. To trigger reviews from GitHub check actions, grant **Checks** read and write access and subscribe to **Check run** events.
+
+---
+
+## ⌨️ CLI Reference
+
+ReviewLite provides a CLI (`uv run reviewlite <command>`) for testing, policy management, and inspection.
+
+### 1. Smoke Test (`smoke`)
+
+Validates GitHub App authentication and line targeting on a PR without running an LLM. Prints the selected line and commit by default; add `--publish` to post a synthetic review comment.
 
 ```sh
 uv run reviewlite smoke OWNER REPO PR_NUMBER \
-  --installation INSTALLATION_ID --repository-id REPO_ID \
-  --path example.py --line 2 --suggestion '    return sum(items)'
+  --installation INSTALLATION_ID \
+  --repository-id REPO_ID \
+  --path example.py \
+  --line 2 \
+  --suggestion '    return sum(items)'
 ```
 
-Open or reopen a PR after installation to test webhook delivery and the worker. ReviewLite ignores draft PRs. To read a report locally, look up the job ID in the `review_jobs` SQLite table and pass it to `uv run reviewlite report JOB_ID`.
+- Add `--publish` to post the review to GitHub.
+- Add `--private-consent` (alongside `ALLOW_PRIVATE_PROCESSING=true`) only when the repository owner has authorized testing on a private repo.
+- Public & private fixture PRs are available for testing at [reviewlite-integration-public#1](https://github.com/suvam-dev/reviewlite-integration-public/pull/1) (repo ID `1487417449`) and [reviewlite-integration-private#1](https://github.com/suvam-dev/reviewlite-integration-private/pull/1) (repo ID `1487417666`).
 
-For an interactive dry run that prints the findings and usage locally, use the model review command. It sends eligible source to the configured provider, so run it only where you have permission to do so.
+### 2. Local Dry-Run Review (`review`)
+
+Runs the full model review workflow locally and prints findings, token usage, and estimated cost without posting to GitHub:
 
 ```sh
 uv run reviewlite review OWNER REPO PR_NUMBER \
-  --installation INSTALLATION_ID --repository-id REPO_ID
+  --installation INSTALLATION_ID \
+  --repository-id REPO_ID
 ```
 
-An authorized operator records private-processing consent and automated publishing separately for each repository. The operator is responsible for checking ownership and keeping a reference to the authorization. GitHub App installation alone grants repository access and does not authorize sending private code to a model provider. Private inference requires approved provider terms, `ALLOW_PRIVATE_PROCESSING=true`, and an explicit repository policy. Automatic publication requires both `AUTO_PUBLISH=true` and the repository's publication policy.
+> **Warning:** This sends eligible source code to your configured LLM provider. Only run it on repositories where you are authorized to do so.
+
+### 3. Repository Policy (`policy`)
+
+Installing a GitHub App grants repository access, **not** authorization to send private code to an external LLM or auto-publish reviews. Both capabilities require:
+1. The corresponding global flag (`ALLOW_PRIVATE_PROCESSING=true` / `AUTO_PUBLISH=true`), **and**
+2. An explicit per-repository policy recorded by an authorized operator with a consent reference:
 
 ```sh
 uv run reviewlite policy INSTALLATION_ID REPO_ID \
   --allow-private --auto-publish --consent OWNER_APPROVAL_REFERENCE
 ```
 
-Only supply the flags that were authorized. Running the policy command with neither flag disables both options.
+Only pass the flags that were authorized. Running `policy` with neither `--allow-private` nor `--auto-publish` disables both for that repository.
 
-## Checks and benchmark
+### 4. Inspect a Job Report (`report`)
+
+Look up a `job_id` in the `review_jobs` SQLite table and print its full JSON report:
 
 ```sh
+uv run reviewlite report JOB_ID
+```
+
+---
+
+## 🧪 Development, Tests & Benchmarks
+
+Run linting, unit tests, and the evaluation benchmark with `uv`:
+
+```sh
+# Lint
 uv run --locked ruff check reviewlite benchmarks tests
+
+# Run tests
 uv run --locked pytest -q
+
+# Run benchmark (requires configured provider credentials)
 uv run --locked python -m benchmarks.evaluate --run
 ```
 
-The benchmark sends ten labeled synthetic cases to the configured provider. It compares a plain diff review, Flash with fixed context, and the adaptive workflow. It writes results only after successfully running all cases. It does not post reviews to GitHub. The default maximum estimated cost is $0.10 per case per strategy. No provider measurements are available until a configured run completes.
+The benchmark evaluates **10 labeled synthetic cases** against the configured model provider, comparing:
+1. Plain diff review
+2. Flash with fixed context
+3. The adaptive Flash → Pro workflow
 
-## Data and limits
+Results are written only after all cases succeed, nothing is posted to GitHub, and the default cost cap is `$0.10` per case per strategy.
 
-ReviewLite stores job and delivery IDs, repository policy, review IDs, coverage counts and token accounting in SQLite. Completed job and delivery data is removed after 30 days. Uninstalling deletes the installation's job and policy data. It does not persist raw PR diffs, model prompts, source snippets, or private keys. It rejects known secret patterns before inference. Pattern detection is incomplete, so enable private inference only under the repository owner's data policy. Context reads use the reviewed commit on the base repository and are unavailable for fork heads. Files with missing or truncated patches, generated content, and patches that exceed the configured request budget are included in the omitted count. Estimated cost is based on configured rates and provider usage where available.
+---
+
+## 🔒 Data, Privacy & Limitations
+
+- **What is stored:** SQLite stores job and delivery IDs, repository policies, review IDs, coverage counts, and token/cost accounting. It does **not** persist raw PR diffs, model prompts, source snippets, or private keys.
+- **Retention:** Completed job and delivery records are automatically purged after **30 days**. Uninstalling the GitHub App deletes that installation's job and policy data.
+- **Secret filtering:** ReviewLite rejects known secret patterns before sending code for inference. Pattern detection is best-effort and incomplete—only enable private inference under the repository owner's data policy.
+- **Fork PRs:** Context reads use the reviewed commit on the base repository and are unavailable for fork heads.
+- **Omitted files:** Files with missing or truncated patches, generated content, or patches exceeding the configured request budget are skipped and tracked in the omitted count.
+- **Cost estimates:** Estimated costs are calculated from configured pricing rates and provider-reported token usage where available.
