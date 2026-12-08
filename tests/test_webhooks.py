@@ -159,6 +159,11 @@ def test_manual_comment_trigger_only_when_auto_review_disabled(tmp_path, monkeyp
         auto_review_on_pr=False,
     )
 
+    monkeypatch.setattr("reviewlite.app.post_review_check", lambda *a, **kw: None)
+    monkeypatch.setattr("reviewlite.app.post_trigger_comment", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        "reviewlite.app.run_worker", lambda settings, store, stop, active: active.set()
+    )
     monkeypatch.setattr(
         "reviewlite.app.GitHub.token", lambda self, installation, repo: "tok"
     )
