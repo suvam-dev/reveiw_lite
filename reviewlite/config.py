@@ -16,6 +16,8 @@ class Settings(BaseSettings):
     github_api_version: str = "2026-03-10"
     database_path: Path = Path("data/reviewlite.db")
     auto_publish: bool = False
+    auto_review_on_pr: bool = True
+    public_base_url: str = "http://127.0.0.1:8000"
     allow_private_processing: bool = False
     max_webhook_bytes: int = 2 * 1024 * 1024
 
