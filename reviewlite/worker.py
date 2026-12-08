@@ -37,6 +37,18 @@ def can_process(settings, policy, private):
     )
 
 
+_SEVERITY_BADGE = {
+    "critical": "🔴 Critical",
+    "high": "🟠 High",
+    "medium": "🟡 Medium",
+    "low": "🔵 Low",
+}
+
+
+def _escape(text: str) -> str:
+    return html.escape(text).replace("@", "＠")
+
+
 def comment_for(finding):
     digest = hashlib.sha256(
         "\x00".join(
@@ -49,9 +61,16 @@ def comment_for(finding):
         ).encode()
     ).hexdigest()[:24]
     marker = f"<!-- reviewlite:finding:{digest} -->"
-    headline = html.escape(finding.title).replace("@", "＠")
-    explanation = html.escape(finding.explanation).replace("@", "＠")
-    body = f"**{finding.severity.title()} · {headline}**\n\n{explanation}"
+    badge = _SEVERITY_BADGE.get(finding.severity, finding.severity.title())
+    headline = _escape(finding.title)
+    explanation = _escape(finding.explanation)
+    lines = [
+        f"_⚠️ Potential issue_ | _{badge}_ | `{_escape(finding.category)}`",
+        "",
+        f"**{headline}**",
+        "",
+        explanation,
+    ]
     fix = finding.suggested_replacement
     if (
         fix
@@ -59,8 +78,67 @@ def comment_for(finding):
         and not any(char in fix for char in "`\r\n\x00")
         and safe_text(fix)
     ):
-        body += f"\n\n```suggestion\n{fix}\n```"
-    return Comment(finding.path, finding.line, body + "\n\n" + marker)
+        lines.extend(["", "🛠️ **Suggested fix**", f"```suggestion\n{fix}\n```"])
+    evidence_items = []
+    for item in finding.evidence:
+        if safe_text(item.quote):
+            span = (
+                f"`{_escape(item.path)}#L{item.start_line}`"
+                if item.start_line == item.end_line
+                else f"`{_escape(item.path)}#L{item.start_line}-L{item.end_line}`"
+            )
+            evidence_items.append(f"- {span}: `{_escape(' '.join(item.quote.split()))}`")
+    details = [
+        f"- **Confidence:** {finding.confidence:.0%} | **Complexity:** {finding.complexity}",
+        *evidence_items,
+    ]
+    lines.extend(
+        [
+            "",
+            "<details>",
+            "<summary>🔍 Evidence & details</summary>",
+            "",
+            *details,
+            "",
+            "</details>",
+            "",
+            marker,
+        ]
+    )
+    return Comment(finding.path, finding.line, "\n".join(lines))
+
+
+def summary_for(result, budget: Budget) -> str:
+    counts = {
+        severity: sum(item.severity == severity for item in result.findings)
+        for severity in ("critical", "high", "medium", "low")
+    }
+    coverage = "Partial (budget or scope limit reached)" if result.partial else "Complete"
+    lines = [
+        "## ReviewLite Summary",
+        "",
+        f"- **Files reviewed:** {result.reviewed} (omitted: {result.omitted})",
+        f"- **Coverage:** {coverage}",
+        f"- **Estimated inference cost:** ${budget.cost:.5f}",
+        "",
+        "| Severity | Count |",
+        "| --- | ---: |",
+        *(
+            f"| {_SEVERITY_BADGE[severity]} | {counts[severity]} |"
+            for severity in ("critical", "high", "medium", "low")
+        ),
+    ]
+    if result.findings:
+        lines.extend(["", "<details>", "<summary>📋 Findings overview</summary>", ""])
+        for item in result.findings:
+            badge = _SEVERITY_BADGE.get(item.severity, item.severity.title())
+            lines.append(
+                f"- {badge} `{_escape(item.path)}#L{item.line}` — **{_escape(item.title)}**"
+            )
+        lines.extend(["", "</details>"])
+    else:
+        lines.extend(["", "✅ No actionable issues found on the reviewed lines."])
+    return "\n".join(lines)
 
 
 def process(store: Store, github: GitHub, job, budget: Budget):
@@ -162,16 +240,7 @@ def process(store: Store, github: GitHub, job, budget: Budget):
     for item in map(comment_for, result.findings):
         if item.body.splitlines()[-1] not in existing:
             comments.append(item)
-    by_severity = ", ".join(
-        f"{severity} {sum(item.severity == severity for item in result.findings)}"
-        for severity in ("critical", "high", "medium", "low")
-    )
-    summary = (
-        f"ReviewLite reviewed {result.reviewed} changed file(s) and omitted {result.omitted}. "
-        f"Verified findings: {by_severity}. Estimated inference cost: ${budget.cost:.5f}."
-    )
-    if result.partial:
-        summary += " Review coverage was partial."
+    summary = summary_for(result, budget)
     try:
         review_id = publish(
             github,
