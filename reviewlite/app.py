@@ -160,6 +160,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         except (httpx.HTTPError, ValueError, KeyError) as exc:
             return RedirectResponse(f"/?msg=Error:+{exc}", status_code=303)
+        if result == "limit_reached":
+            return RedirectResponse(
+                f"/?msg=PR+limit+reached+({settings.max_prs_per_account}+PRs+max+per+account)",
+                status_code=303,
+            )
         if result not in ("queued", "duplicate"):
             return RedirectResponse(pr_url, status_code=303)
         return HTMLResponse(
@@ -313,6 +318,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 event,
                 payload,
                 allow_pr_events=settings.auto_review_on_pr,
+                max_prs_per_account=settings.max_prs_per_account,
             )
         )
         return {"status": result}

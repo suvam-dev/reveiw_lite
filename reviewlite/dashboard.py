@@ -107,7 +107,13 @@ def trigger_review(
         repository=repo_obj,
         pull_request=pr_obj,
     )
-    return store.record(f"ui-trigger:{uuid4().hex}", "pull_request", event, allow_pr_events=True)
+    return store.record(
+        f"ui-trigger:{uuid4().hex}",
+        "pull_request",
+        event,
+        allow_pr_events=True,
+        max_prs_per_account=settings.max_prs_per_account,
+    )
 
 
 def render_dashboard(settings: Settings, store: Store, banner: str = "") -> str:
@@ -217,7 +223,7 @@ def render_dashboard(settings: Settings, store: Store, banner: str = "") -> str:
       <h1>ReviewLite</h1>
       <a href="/" class="btn secondary">Refresh</a>
     </div>
-    <div class="meta">Mode: <strong>{mode}</strong> · Publishing: <strong>{pub}</strong> · Model: <code>{model}</code></div>
+    <div class="meta">Mode: <strong>{mode}</strong> · Publishing: <strong>{pub}</strong> · Model: <code>{model}</code> · Limit: <strong>{settings.max_prs_per_account} PRs/account</strong></div>
     {banner_html}
     <div class="card">
       <h2>Open Pull Requests</h2>

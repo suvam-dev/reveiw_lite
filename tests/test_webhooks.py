@@ -369,3 +369,41 @@ def test_check_run_button_and_rerequest_trigger(tmp_path, monkeypatch):
         )
         assert res.json() == {"status": "queued"}
         assert Store(path).claim()["number"] == 7
+
+
+def test_per_account_pr_limit_enforced(tmp_path):
+    from reviewlite.github.webhooks import PullEvent
+
+    store = Store(tmp_path / "jobs.db")
+    store.initialize()
+
+    def make_event(installation_id: int, pr_number: int, sha_char: str = "a"):
+        return PullEvent.model_validate(
+            {
+                "installation": {"id": installation_id},
+                "repository": {
+                    "id": 2,
+                    "name": "sandbox",
+                    "owner": {"login": "owner"},
+                    "private": False,
+                },
+                "pull_request": {
+                    "number": pr_number,
+                    "state": "open",
+                    "draft": False,
+                    "head": {"sha": sha_char * 40},
+                    "base": {"sha": "b" * 40},
+                },
+                "action": "manual_trigger",
+            }
+        )
+
+    for num in range(1, 16):
+        assert store.record(f"d-{num}", "pull_request", make_event(1, num)) == "queued"
+
+    # Re-running an already-counted PR still succeeds
+    assert store.record("d-rerun", "pull_request", make_event(1, 1, "c")) == "queued"
+    # 16th distinct PR for the same account is blocked
+    assert store.record("d-16", "pull_request", make_event(1, 16)) == "limit_reached"
+    # Another account still has its own 15-PR quota
+    assert store.record("d-other", "pull_request", make_event(2, 1)) == "queued"
