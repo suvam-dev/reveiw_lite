@@ -68,6 +68,7 @@ class Store:
         event: str,
         payload: PullEvent | InstallationEvent | None,
         allow_pr_events: bool = True,
+        max_prs_per_account: int = 15,
     ):
         with self.connect() as db:
             inserted = db.execute(
@@ -79,7 +80,12 @@ class Store:
             if isinstance(payload, InstallationEvent):
                 self._installation(db, payload)
             if isinstance(payload, PullEvent):
-                return self._enqueue(db, payload, allow_pr_events=allow_pr_events)
+                return self._enqueue(
+                    db,
+                    payload,
+                    allow_pr_events=allow_pr_events,
+                    max_prs_per_account=max_prs_per_account,
+                )
             return "accepted"
 
     def _installation(self, db, event: InstallationEvent):
@@ -113,7 +119,13 @@ class Store:
                 (installation,),
             )
 
-    def _enqueue(self, db, event: PullEvent, allow_pr_events: bool = True):
+    def _enqueue(
+        self,
+        db,
+        event: PullEvent,
+        allow_pr_events: bool = True,
+        max_prs_per_account: int = 15,
+    ):
         repo = event.repository
         pr = event.pull_request
         scope = (event.installation.id, repo.id, pr.number)
@@ -136,6 +148,21 @@ class Store:
             "SELECT active FROM installations WHERE id=?", (scope[0],)
         ).fetchone()[0]:
             return "ignored"
+        counted_states = "('queued', 'running', 'completed', 'partial')"
+        already_counted = db.execute(
+            f"""SELECT 1 FROM review_jobs
+            WHERE installation_id=? AND repository_id=? AND number=? AND status IN {counted_states}
+            LIMIT 1""",
+            scope,
+        ).fetchone()
+        if not already_counted:
+            used = db.execute(
+                f"""SELECT COUNT(DISTINCT repository_id || ':' || number) FROM review_jobs
+                WHERE installation_id=? AND status IN {counted_states}""",
+                (scope[0],),
+            ).fetchone()[0]
+            if used >= max_prs_per_account:
+                return "limit_reached"
         policy = db.execute(
             "SELECT version FROM repository_policies WHERE installation_id=? AND repository_id=?",
             scope[:2],
