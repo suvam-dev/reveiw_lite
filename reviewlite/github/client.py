@@ -79,9 +79,30 @@ class GitHub:
         return None
 
     def token(self, installation: int, repository: int) -> str:
-        key = (installation, repository)
+        return self._mint_token(
+            installation,
+            repository,
+            {"contents": "read", "pull_requests": "write"},
+            cache_key=(installation, repository),
+        )
+
+    def checks_token(self, installation: int, repository: int) -> str:
+        return self._mint_token(
+            installation,
+            repository,
+            {"checks": "write"},
+            cache_key=(installation, repository, "checks"),
+        )
+
+    def _mint_token(
+        self,
+        installation: int,
+        repository: int,
+        permissions: dict[str, str],
+        cache_key: tuple,
+    ) -> str:
         now = int(time.time())
-        if (cached := self.tokens.get(key)) and cached[1] > now + 60:
+        if (cached := self.tokens.get(cache_key)) and cached[1] > now + 60:
             return cached[0]
         path = self.settings.github_app_private_key_path
         app_id = self.settings.github_app_id
@@ -98,14 +119,11 @@ class GitHub:
             app_token,
             json={
                 "repository_ids": [repository],
-                "permissions": {
-                    "contents": "read",
-                    "pull_requests": "write",
-                },
+                "permissions": permissions,
             },
         ).json()
         expires = datetime.fromisoformat(data["expires_at"]).timestamp()
-        self.tokens[key] = (data["token"], expires)
+        self.tokens[cache_key] = (data["token"], expires)
         return data["token"]
 
     def pages(self, path: str, token: str, limit: int = 30) -> Iterator[dict]:

@@ -63,7 +63,11 @@ class Store:
         self.prune()
 
     def record(
-        self, delivery: str, event: str, payload: PullEvent | InstallationEvent | None
+        self,
+        delivery: str,
+        event: str,
+        payload: PullEvent | InstallationEvent | None,
+        allow_pr_events: bool = True,
     ):
         with self.connect() as db:
             inserted = db.execute(
@@ -75,7 +79,7 @@ class Store:
             if isinstance(payload, InstallationEvent):
                 self._installation(db, payload)
             if isinstance(payload, PullEvent):
-                return self._enqueue(db, payload)
+                return self._enqueue(db, payload, allow_pr_events=allow_pr_events)
             return "accepted"
 
     def _installation(self, db, event: InstallationEvent):
@@ -109,7 +113,7 @@ class Store:
                 (installation,),
             )
 
-    def _enqueue(self, db, event: PullEvent):
+    def _enqueue(self, db, event: PullEvent, allow_pr_events: bool = True):
         repo = event.repository
         pr = event.pull_request
         scope = (event.installation.id, repo.id, pr.number)
@@ -120,7 +124,12 @@ class Store:
                 scope,
             )
             return "cancelled"
-        if event.action not in REVIEW_ACTIONS or pr.draft or pr.state != "open":
+        manual = event.action == "manual_trigger"
+        if (
+            (not manual and (not allow_pr_events or event.action not in REVIEW_ACTIONS))
+            or pr.draft
+            or pr.state != "open"
+        ):
             return "ignored"
         db.execute("INSERT OR IGNORE INTO installations VALUES (?, 1)", (scope[0],))
         if not db.execute(
@@ -131,6 +140,24 @@ class Store:
             "SELECT version FROM repository_policies WHERE installation_id=? AND repository_id=?",
             scope[:2],
         ).fetchone()
+        policy_version = policy["version"] if policy else 1
+        now = time()
+        if manual:
+            existing = db.execute(
+                """SELECT id, status FROM review_jobs
+                WHERE installation_id=? AND repository_id=? AND number=? AND head_sha=? AND policy_version=?""",
+                (*scope, pr.head.sha, policy_version),
+            ).fetchone()
+            if existing:
+                if existing["status"] in ("queued", "running"):
+                    return "duplicate"
+                db.execute(
+                    """UPDATE review_jobs
+                    SET base_sha=?, status='queued', attempts=0, lease=NULL, created=?, report=NULL, review_id=NULL
+                    WHERE id=?""",
+                    (pr.base.sha, now, existing["id"]),
+                )
+                return "queued"
         inserted = db.execute(
             """INSERT OR IGNORE INTO review_jobs
             (id, installation_id, repository_id, number, owner, repo, base_sha, head_sha,
@@ -142,8 +169,8 @@ class Store:
                 repo.name,
                 pr.base.sha,
                 pr.head.sha,
-                policy["version"] if policy else 1,
-                time(),
+                policy_version,
+                now,
             ),
         ).rowcount
         return "queued" if inserted else "duplicate"
@@ -252,6 +279,30 @@ class Store:
                 )
             ]
             return summary
+
+    def policies(self) -> list[dict]:
+        with self.connect() as db:
+            return [
+                dict(row)
+                for row in db.execute(
+                    "SELECT installation_id, repository_id, private_opt_in, auto_publish FROM repository_policies"
+                )
+            ]
+
+    def recent_jobs(self, limit: int = 20) -> list[dict]:
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT id, installation_id, repository_id, owner, repo, number,
+                          head_sha, status, report, review_id, created
+                   FROM review_jobs ORDER BY created DESC LIMIT ?""",
+                (limit,),
+            ).fetchall()
+            out = []
+            for row in rows:
+                item = dict(row)
+                item["report"] = json.loads(item["report"]) if item["report"] else None
+                out.append(item)
+            return out
 
     def prune(self):
         cutoff = time() - 30 * 86400

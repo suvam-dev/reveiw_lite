@@ -13,6 +13,7 @@ from reviewlite.agent.budget import Budget, Pricing
 from reviewlite.agent.graph import review, safe_text
 from reviewlite.agent.models import Gemini
 from reviewlite.config import Settings
+from reviewlite.github.checks import post_review_check
 from reviewlite.github.client import GitHub
 from reviewlite.github.publisher import Comment, StalePullRequest, publish
 from reviewlite.github.source import load_source
@@ -207,6 +208,19 @@ def process(store: Store, github: GitHub, job, budget: Budget):
             and policy["version"] == job["policy_version"]
         )
 
+    post_review_check(
+        settings,
+        job["installation_id"],
+        job["repository_id"],
+        job["owner"],
+        job["repo"],
+        pr.head.sha,
+        status="in_progress",
+        conclusion=None,
+        title="Reviewing PR...",
+        summary="ReviewLite is analyzing this PR.",
+        include_action=False,
+    )
     result = review(source, Gemini(budget, still_authorized), budget)
     status = "partial" if result.partial else "completed"
     # Persist counts and usage, keeping model output and private source in memory.
@@ -255,6 +269,19 @@ def process(store: Store, github: GitHub, job, budget: Budget):
     except StalePullRequest:
         enqueue_new_head(github.pull(path, token))
         return "superseded", report, None
+    post_review_check(
+        settings,
+        job["installation_id"],
+        job["repository_id"],
+        job["owner"],
+        job["repo"],
+        pr.head.sha,
+        status="completed",
+        conclusion="success",
+        title=f"Reviewed ({len(result.findings)} finding(s))",
+        summary=summary,
+        include_action=True,
+    )
     return status, report, review_id
 
 
